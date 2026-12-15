@@ -4,7 +4,7 @@
 
 `Meniscus` replaces the fragmented four-tool single-cell preprocessing chain — `SoupX`/`CellBender` (ambient RNA decontamination), `Scrublet`/`DoubletFinder` (doublet detection), `normalize_total -> log1p -> HVG -> PCA` (heuristic variance transformation), and `scVI`/`MAGIC` (latent integration and count denoising) — with **one unified Negative Binomial count-physics model** that runs in **seconds on GPU** (and 31 seconds on CPU for 50,000 synthetic sparse cells), scaling up to **412,000 real-density 10x PBMC cells (869M nonzeros) in 56 seconds** on an 80 GB GPU.
 
-![Meniscus architecture, real-density and synthetic scaling, and 7-atlas scIB trade-off](https://raw.githubusercontent.com/openevidence/meniscus/main/figures/fig1_architecture_and_scaling.png)
+![Meniscus architecture, real-density and synthetic scaling, and 7-atlas scIB trade-off](figures/fig1_architecture_and_scaling.png)
 
 ---
 
@@ -99,7 +99,7 @@ All Meniscus numbers below come verbatim from one unified run of the released `m
 
 ### 1. Ambient RNA Decontamination & Doublet Detection
 
-![Ambient decontamination and 16-dataset real doublet detection](https://raw.githubusercontent.com/openevidence/meniscus/main/figures/fig2_ambient_and_doublets.png)
+![Ambient decontamination and 16-dataset real doublet detection](figures/fig2_ambient_and_doublets.png)
 
 #### Ambient RNA Decontamination (Dev + Blind Held-Out)
 
@@ -130,7 +130,7 @@ All Meniscus numbers below come verbatim from one unified run of the released `m
 
 ### 2. Cross-Batch Latent Representation (scIB), Online `transform()`, and Denoising
 
-![Cross-batch integration, 7-atlas scIB breakdown, and count denoising](https://raw.githubusercontent.com/openevidence/meniscus/main/figures/fig3_integration_and_denoising.png)
+![Cross-batch integration, 7-atlas scIB breakdown, and count denoising](figures/fig3_integration_and_denoising.png)
 
 #### Multi-Batch scIB Benchmarks (4 Dev + 3 Blind Held-Out Atlases)
 

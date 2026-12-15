@@ -1,11 +1,11 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "meniscus-sc"
-version = "0.2.0"
-description = "Unified zero-tuning count-physics preprocessing for single-cell RNA-seq: joint ambient decontamination, calibrated doublet detection, denoising, and batch-aware latent representation."
+version = "0.3.0"
+description = "Unified count-physics preprocessing for single-cell RNA-seq with zero-tuning defaults: joint ambient decontamination, doublet detection, denoising, and batch-aware latent representation."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -35,8 +35,3 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-
-[project.urls]
-Homepage = "https://github.com/openevidence/meniscus"
-Repository = "https://github.com/openevidence/meniscus"
-Issues = "https://github.com/openevidence/meniscus/issues"

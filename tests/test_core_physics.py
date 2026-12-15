@@ -68,12 +68,12 @@ def test_sparse_fit_transform_and_zero_drift(device):
 
     # Verify exact zero reference drift after online transform(X_new)
     Z_ref_before = model.Z_ref_.detach().cpu().numpy().copy()
-    V_before = model.nb_state_["V"].detach().cpu().numpy().copy()
+    V_before = model.spec_state_["V"].detach().cpu().numpy().copy()
     q = model.transform(X[:80])
     assert q["Z"].shape == (80, out["K_star"])
     assert np.all(np.isfinite(q["Z"]))
     assert np.max(np.abs(model.Z_ref_.detach().cpu().numpy() - Z_ref_before)) == 0.0
-    assert np.max(np.abs(model.nb_state_["V"].detach().cpu().numpy() - V_before)) == 0.0
+    assert np.max(np.abs(model.spec_state_["V"].detach().cpu().numpy() - V_before)) == 0.0
 
 
 def test_anndata_dropin_api_and_zero_genes():

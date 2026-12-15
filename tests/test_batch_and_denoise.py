@@ -21,7 +21,7 @@ def test_batch_mixing_preserves_batch_unique_lineage():
         p[t, t * 50 : (t + 1) * 50] = 6.0
     p /= p.sum(axis=1, keepdims=True)
     b_mult = np.ones((2, G))
-    b_mult[1] = np.exp(rng.normal(0.0, 0.35, size=G))
+    b_mult[1] = np.exp(rng.normal(0.0, 0.55, size=G))
     L = rng.lognormal(np.log(1200.0), 0.2, size=N)
     X = sp.csr_matrix(rng.poisson(L[:, None] * p[types] * b_mult[batches]).astype(np.float32))
 
@@ -40,7 +40,7 @@ def test_batch_mixing_preserves_batch_unique_lineage():
 
     # 2. Shared Types 0..3 must substantially improve cross-batch mixing over unintegrated baseline
     cross_batch = float((batches[nbrs[shared]] != batches[shared, None]).mean())
-    assert cross_batch >= max(0.25, cross_un + 0.20), (
+    assert cross_batch >= 0.30 and cross_batch > cross_un + 0.15, (
         f"Shared lineages failed to mix across batches (aligned={cross_batch:.3f} vs unintegrated={cross_un:.3f})"
     )
 

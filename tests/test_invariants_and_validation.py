@@ -134,3 +134,116 @@ def test_anndata_reordered_genes_rejected():
         mdl.transform(ad_rev)
     with pytest.raises(ValueError, match="var_names"):
         mdl.denoise(ad_rev)
+
+
+@pytest.mark.parametrize("theta_true", [5.0, 1.0])
+def test_pure_nb_noise_null_no_rank_inflation(theta_true):
+    """Structure-free NB noise at theta=5 or theta=1 must not inflate biological rank K_raw."""
+    rng = np.random.default_rng(70 + int(theta_true))
+    N, G = 1200, 600
+    p0 = rng.dirichlet(np.ones(G) * 0.5)
+    gam = rng.gamma(theta_true, 1.0 / theta_true, size=(N, G))
+    X = sp.csr_matrix(rng.poisson(800.0 * p0[None, :] * gam).astype(np.float32))
+    out = Meniscus(device="cpu", seed=0).fit_transform(X)
+    assert out["K_raw"] <= 2, f"Expected K_raw <= 2 on pure NB noise (theta={theta_true}), got {out['K_raw']}"
+
+
+def test_skewed_empty_droplets_conjugate_recovery():
+    """Conjugate EB ambient update must recover >=75% ambient removal even when empty droplets are 5x skewed."""
+    rng = np.random.default_rng(71)
+    N, G = 800, 400
+    types = np.array([0] * 400 + [1] * 400)
+    p = np.zeros((2, G), dtype=np.float64)
+    p[0, :200] = 1.0 / 200.0
+    p[1, 200:] = 1.0 / 200.0
+    p_amb_true = 0.5 * p[0] + 0.5 * p[1]
+    X = sp.csr_matrix(rng.poisson(1000.0 * p[types] + 60.0 * p_amb_true[None, :]).astype(np.float32))
+    # Skew empty droplets 5x toward lineage 0
+    p_emp_skew = p_amb_true.copy()
+    p_emp_skew[200:] *= 0.2
+    off_raw = float(X[:400, 200:].sum() + X[400:, :200].sum())
+
+    out = Meniscus(device="cpu", seed=0).fit_transform(X, empty_profile=p_emp_skew * 50000.0)
+    Xc = out["X_clean"]
+    off_clean = float(Xc[:400, 200:].sum() + Xc[400:, :200].sum())
+    removed = 1.0 - off_clean / off_raw
+    assert removed >= 0.75, f"Expected >=75% removal under 5x empty-droplet skew, got {100*removed:.1f}%"
+
+
+def test_large_n_above_null_cap_no_rank_inflation():
+    """Above the 30,000-cell null cap with realistic gene count (G=3,000), MP rescaling keeps K_raw <= 1 on pure noise."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    rng = np.random.default_rng(75)
+    N, G = 60_000, 3_000
+    # Fast sparse Poisson draw via per-gene event counts (O(nnz), ~1s on CPU/GPU)
+    p0 = rng.dirichlet(np.ones(G) * 0.5)
+    L_const = 1000.0
+    m_g = rng.poisson(N * L_const * p0)
+    tot = int(m_g.sum())
+    rows = rng.integers(0, N, size=tot, dtype=np.int32)
+    cols = np.repeat(np.arange(G, dtype=np.int32), m_g)
+    X = sp.csr_matrix((np.ones(tot, dtype=np.float32), (rows, cols)), shape=(N, G))
+    X.sum_duplicates()
+    out = Meniscus(device=device, seed=0).fit_transform(X)
+    assert out["K_raw"] <= 1, f"MP null rescaling failed at N={N}, G={G}: K_raw={out['K_raw']}"
+
+
+def test_duplicate_csr_entries_canonicalized():
+    """An uncanonicalized CSR matrix with duplicate (row, col) entries must match summed CSR identically."""
+    rng = np.random.default_rng(76)
+    X_base = sp.csr_matrix(rng.poisson(0.5, size=(200, 150)).astype(np.float32))
+    # Create uncanonicalized CSR containing duplicated entries that sum to 2 * X_base
+    X_double = (X_base * 2.0).tocsr()
+    X_dup = sp.csr_matrix(
+        (
+            np.concatenate([X_base.data, X_base.data]),
+            np.concatenate([X_base.indices, X_base.indices]),
+            np.concatenate([[0], np.cumsum(np.diff(X_base.indptr) * 2)]),
+        ),
+        shape=X_base.shape,
+    )
+    # Build proper per-row duplicate CSR cleanly via COO -> CSR without summing duplicates
+    coo = X_base.tocoo()
+    rows = np.concatenate([coo.row, coo.row])
+    cols = np.concatenate([coo.col, coo.col])
+    vals = np.concatenate([coo.data, coo.data])
+    order = np.argsort(rows, kind="mergesort")
+    counts = np.bincount(rows[order], minlength=X_base.shape[0])
+    indptr = np.concatenate([[0], np.cumsum(counts)])
+    X_dup = sp.csr_matrix((vals[order], cols[order], indptr), shape=X_base.shape)
+    assert not X_dup.has_canonical_format
+
+    o1 = Meniscus(device="cpu", seed=0).fit_transform(X_double)
+    o2 = Meniscus(device="cpu", seed=0).fit_transform(X_dup)
+    assert np.allclose(o1["phi_b"], o2["phi_b"], atol=1e-5)
+    assert np.allclose(o1["Z"], o2["Z"], atol=1e-5)
+    assert np.allclose(o1["doublet_prob"], o2["doublet_prob"], atol=1e-5)
+
+
+def test_denoise_batch_subset_uses_fitted_pcr_factor():
+    """Denoising a single high-PCR batch subset must apply that batch's fitted phi_b, not batch 0's."""
+    rng = np.random.default_rng(77)
+    N, G = 400, 150
+    p = np.full((2, G), 0.1)
+    p[0, :40] = 4.0
+    p[1, 40:80] = 4.0
+    p /= p.sum(axis=1, keepdims=True)
+    types = rng.integers(0, 2, size=N)
+    batches = np.array(["umi"] * 200 + ["pcr"] * 200)
+    X_u = rng.poisson(600.0 * p[types[:200]])
+    X_p = rng.poisson(600.0 * p[types[200:]]) * 40.0
+    X = sp.csr_matrix(np.vstack([X_u, X_p]).astype(np.float32))
+
+    m = Meniscus(device="cpu", seed=0)
+    out = m.fit_transform(X, batch_idx=batches)
+    assert m.phi_b_[m.batch_label_map_["pcr"]] > 20.0
+    mu_sub_pcr = m.denoise(X[200:], batch_idx=batches[200:], Z=out["Z"][200:])
+    # Calling with the wrong batch label ("umi", phi ~ 1.0) must give measurably less shrinkage
+    mu_wrong_lbl = m.denoise(X[200:], batch_idx=np.array(["umi"] * 200), Z=out["Z"][200:])
+    from meniscus._denoising import denoise_adaptive_manifold_eb
+    mu_exact = denoise_adaptive_manifold_eb(
+        X[200:], out["Z"][200:], m.theta_full_, np.zeros(200, dtype=np.int64),
+        m.device, phi_b=np.array([m.phi_b_[m.batch_label_map_["pcr"]]], dtype=np.float32),
+    )
+    assert np.allclose(mu_sub_pcr, mu_exact, rtol=1e-5, atol=1e-5)
+    assert float(np.mean(np.abs(mu_sub_pcr - mu_wrong_lbl))) > 5.0

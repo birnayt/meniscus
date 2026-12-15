@@ -1,5 +1,5 @@
-"""Meniscus: Unified zero-tuning count-physics preprocessing for single-cell RNA-seq."""
+"""Meniscus: Unified count-physics preprocessing for single-cell RNA-seq with zero-tuning defaults."""
 from .model import Meniscus
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = ["Meniscus", "__version__"]

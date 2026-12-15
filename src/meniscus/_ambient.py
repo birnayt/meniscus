@@ -132,10 +132,12 @@ def decontaminate_ambient_spike_slab(
             ep = np.broadcast_to(ep[None, :], (B, G)).copy()
         ep = np.maximum(ep, 0.0)
         p_emp = ep / np.maximum(ep.sum(axis=1, keepdims=True), 1e-12)
-        p_amb = torch.as_tensor(p_emp, dtype=torch.float32, device=device)
-        p_amb = (p_amb + 1e-10)
-        p_amb = p_amb / p_amb.sum(dim=1, keepdim=True)
+        p_emp_all = torch.as_tensor(p_emp, dtype=torch.float32, device=device)
+        p_emp_all = (p_emp_all + 1e-10)
+        p_emp_all = p_emp_all / p_emp_all.sum(dim=1, keepdim=True)
+        p_amb = p_emp_all.clone()
     else:
+        p_emp_all = None
         p_amb = (p_bulk + 1e-10)
         p_amb = p_amb / p_amb.sum(dim=1, keepdim=True)
 
@@ -242,26 +244,34 @@ def decontaminate_ambient_spike_slab(
             w_sh = den_c / (den_c + 20.0)
             a_bar_c = torch.minimum((w_sh * a_mle + (1.0 - w_sh) * a_shared).clamp(min=0.0), 0.25 * mean_L_c)
 
-            if not has_empty:
-                y_amb_g = (q_sil * Y_cg).sum(dim=0)
-                if float(y_amb_g.sum().item()) > 10.0:
-                    Y_endo_cg = (Y_cg - N_bc[:, None] * a_bar_c[:, None] * p_amb_b[None, :]).clamp(min=0.0) * (1.0 - q_sil)
-                    P_endo = Y_endo_cg / Y_endo_cg.sum(dim=1, keepdim=True).clamp(min=1.0)
-                    silent_any = (q_sil.max(dim=0).values > 0.3) & sig_gene
-                    if int(silent_any.sum().item()) >= 5:
-                        P_sub = P_endo[:, silent_any]
-                        E_sub = ((N_bc * a_bar_c)[:, None] * q_sil[:, silent_any]).sum(dim=0).clamp(min=1e-6)
-                        y_sub = y_amb_g[silent_any]
-                        omega = N_bc / N_bc.sum().clamp(min=1.0)
-                        for _ in range(10):
-                            mix = (omega @ P_sub).clamp(min=1e-12)
-                            omega = omega * ((P_sub @ (y_sub / mix)) / (P_sub @ E_sub).clamp(min=1e-8))
-                            omega = omega / omega.sum().clamp(min=1e-12)
-                        p_lysis = (omega @ P_endo).clamp(min=1e-10)
-                        p_amb_b = p_lysis / p_lysis.sum()
+            # Conjugate Dirichlet-Multinomial Empirical-Bayes ambient profile update:
+            # Uses off-lineage silent counts in both de novo and empty-droplet modes so skewed
+            # low-UMI empty barcodes automatically adapt toward the observed cellular soup.
+            y_amb_g = (q_sil * Y_cg).sum(dim=0)
+            tot_amb_obs = float(y_amb_g.sum().item())
+            if tot_amb_obs > 10.0:
+                Y_endo_cg = (Y_cg - N_bc[:, None] * a_bar_c[:, None] * p_amb_b[None, :]).clamp(min=0.0) * (1.0 - q_sil)
+                P_endo = Y_endo_cg / Y_endo_cg.sum(dim=1, keepdim=True).clamp(min=1.0)
+                silent_any = (q_sil.max(dim=0).values > 0.3) & sig_gene
+                if int(silent_any.sum().item()) >= 5:
+                    P_sub = P_endo[:, silent_any]
+                    E_sub = ((N_bc * a_bar_c)[:, None] * q_sil[:, silent_any]).sum(dim=0).clamp(min=1e-6)
+                    y_sub = y_amb_g[silent_any]
+                    omega = N_bc / N_bc.sum().clamp(min=1.0)
+                    for _ in range(10):
+                        mix = (omega @ P_sub).clamp(min=1e-12)
+                        omega = omega * ((P_sub @ (y_sub / mix)) / (P_sub @ E_sub).clamp(min=1e-8))
+                        omega = omega / omega.sum().clamp(min=1e-12)
+                    p_lysis = (omega @ P_endo).clamp(min=1e-10)
+                    p_lysis = p_lysis / p_lysis.sum()
+                    if has_empty:
+                        w_data = tot_amb_obs / (tot_amb_obs + 200.0)
+                        p_amb_b = (1.0 - w_data) * p_emp_all[b] + w_data * p_lysis
+                        p_amb_b = p_amb_b / p_amb_b.sum().clamp(min=1e-12)
+                    else:
+                        p_amb_b = p_lysis
 
-        if not has_empty:
-            p_amb[b] = p_amb_b
+        p_amb[b] = p_amb_b
 
         obs_sil_glob = torch.zeros(N, dtype=torch.float32, device=device)
         for s0 in range(0, nnz, chunk):

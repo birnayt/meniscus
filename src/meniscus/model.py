@@ -1,4 +1,4 @@
-"""Public Meniscus estimator supporting both AnnData and scipy.sparse inputs."""
+"""Public Meniscus v0.3.0 estimator supporting both AnnData and scipy.sparse inputs."""
 from __future__ import annotations
 
 import math
@@ -11,9 +11,8 @@ from ._spectral import (
     resolve_device,
     csr_to_coo_tensors,
     estimate_batch_pcr_factor,
-    centered_poisson_deviance_rank,
-    exact_nb_deviance_svd,
-    project_nb_deviance_frozen,
+    anscombe_nb_svd,
+    project_anscombe_nb_frozen,
     estimate_conditional_eb_dispersion_from_clusters,
 )
 from ._ambient import decontaminate_ambient_spike_slab
@@ -29,6 +28,7 @@ def _is_anndata(obj: Any) -> bool:
 def _to_clean_csr(X: Any) -> sp.csr_matrix:
     if sp.issparse(X):
         X_csr = X.tocsr().astype(np.float32, copy=True)
+        X_csr.sum_duplicates()
     else:
         arr = np.asarray(X, dtype=np.float32)
         if not np.all(np.isfinite(arr)):
@@ -42,10 +42,11 @@ def _to_clean_csr(X: Any) -> sp.csr_matrix:
     return X_csr
 
 
-def _normalize_batch_idx(batch_idx: Any, n_obs: int) -> np.ndarray:
+def _normalize_batch_idx(batch_idx: Any, n_obs: int, return_map: bool = False):
     """Validate and canonically remap batch labels to contiguous 0..B-1 int64 codes."""
     if batch_idx is None:
-        return np.zeros(n_obs, dtype=np.int64)
+        codes = np.zeros(n_obs, dtype=np.int64)
+        return (codes, None) if return_map else codes
     arr = np.asarray(batch_idx)
     if arr.ndim != 1 or arr.shape[0] != n_obs:
         raise ValueError(f"batch_idx must be 1-D of length {n_obs}, got shape {arr.shape}")
@@ -54,11 +55,12 @@ def _normalize_batch_idx(batch_idx: Any, n_obs: int) -> np.ndarray:
     if np.issubdtype(arr.dtype, np.integer):
         if arr.size > 0 and int(arr.min()) < 0:
             raise ValueError("batch_idx cannot contain negative integers.")
-        _, inv = np.unique(arr, return_inverse=True)
-        return inv.astype(np.int64)
-    # String / object / categorical labels
-    _, inv = np.unique(arr.astype(str), return_inverse=True)
-    return inv.astype(np.int64)
+        uniq, inv = np.unique(arr, return_inverse=True)
+        lmap = {int(u): i for i, u in enumerate(uniq)}
+        return (inv.astype(np.int64), lmap) if return_map else inv.astype(np.int64)
+    uniq, inv = np.unique(arr.astype(str), return_inverse=True)
+    lmap = {str(u): i for i, u in enumerate(uniq)}
+    return (inv.astype(np.int64), lmap) if return_map else inv.astype(np.int64)
 
 
 def _extract_aligned_empty_profile(adata: Any, empty_adata: Any) -> np.ndarray:
@@ -82,7 +84,7 @@ def _extract_aligned_empty_profile(adata: Any, empty_adata: Any) -> np.ndarray:
 
 
 class Meniscus:
-    """Unified count-physics preprocessing for single-cell RNA-seq.
+    """Unified count-physics preprocessing for single-cell RNA-seq with zero-tuning defaults.
 
     Jointly estimates from a raw sparse count matrix (with optional batch covariates
     and optional empty-droplet background profile):
@@ -91,13 +93,6 @@ class Meniscus:
       - Conditional Empirical-Bayes gene dispersion and variance-stabilized count denoising,
       - Batch-aware low-dimensional latent representation with zero-drift online
         ``transform(adata_new)``.
-
-    Parameters
-    ----------
-    device : str or torch.device, default="auto"
-        Compute device ("auto", "cuda", or "cpu").
-    seed : int, default=0
-        Random seed for deterministic CPU execution and seeded randomized SVD / sampling.
     """
 
     def __init__(self, device: str | torch.device = "auto", seed: int = 0):
@@ -124,16 +119,16 @@ class Meniscus:
             if batch_idx is None and batch_key is not None:
                 if batch_key not in adata.obs.columns:
                     raise KeyError(f"batch_key '{batch_key}' not found in adata.obs")
-                batch_idx_np = _normalize_batch_idx(adata.obs[batch_key].astype(str).to_numpy(), X_full.shape[0])
+                batch_idx_np, batch_lmap = _normalize_batch_idx(adata.obs[batch_key].astype(str).to_numpy(), X_full.shape[0], return_map=True)
             else:
-                batch_idx_np = _normalize_batch_idx(batch_idx, X_full.shape[0])
+                batch_idx_np, batch_lmap = _normalize_batch_idx(batch_idx, X_full.shape[0], return_map=True)
 
             if empty_profile is None and empty_adata is not None:
                 empty_profile = _extract_aligned_empty_profile(adata, empty_adata)
         else:
             adata = None
             X_full = _to_clean_csr(data)
-            batch_idx_np = _normalize_batch_idx(batch_idx, X_full.shape[0])
+            batch_idx_np, batch_lmap = _normalize_batch_idx(batch_idx, X_full.shape[0], return_map=True)
 
         N_full, G_full = X_full.shape
         if N_full == 0 or G_full == 0:
@@ -171,61 +166,69 @@ class Meniscus:
         phi_b = estimate_batch_pcr_factor(row, col, val_raw, b_idx, B, N_full, G_act)
         val_eff = val_raw / phi_b[b_idx[row.long()]]
 
-        # 2. Pass 1: Intrinsic rank K* via globally centered Signed Poisson Deviance SVD + 1-draw null
-        p1 = centered_poisson_deviance_rank(row, col, val_eff, N_full, G_act, seed=self.seed)
-        K_star = p1["K_star"]
+        # 2. Pass 1: Fast Anscombe-NB SVD -> aligned micro-states -> conditional EB NB dispersion theta_g
+        th_init = torch.full((G_act,), 10.0, dtype=torch.float32, device=device)
+        p1 = anscombe_nb_svd(row, col, val_eff, b_idx, B, N_full, G_act, th_init, compute_null=False, K_fixed=30, seed=self.seed)
         L_eff = p1["L"]
-        Z_p1 = p1["U"] * p1["S"][None, :]
-
-        # 3. Aligned micro-state partition -> Conditional Empirical-Bayes NB Dispersion theta_g
         M_micro = max(2, min(48, int(round(math.sqrt(N_full) * 0.4))))
         Z_for_theta = (
-            batch_unique_safe_align(Z_p1, b_idx, torch.ones(N_full, device=device), B, n_rounds=3, seed=self.seed)
+            batch_unique_safe_align(p1["Z"], b_idx, torch.ones(N_full, device=device), B, n_rounds=3, seed=self.seed)
             if B > 1
-            else Z_p1
+            else p1["Z"]
         )
         state_idx = fast_kmeans_anchors(Z_for_theta, M_micro, seed=self.seed)
         M = int(state_idx.max().item()) + 1
         theta_g = estimate_conditional_eb_dispersion_from_clusters(
             row, col, val_eff, state_idx, b_idx, L_eff, M, B, G_act
         )
-        del p1, Z_p1, Z_for_theta
+        del p1, Z_for_theta
 
-        # 4. Pass 2: Globally centered Rank-8 Separable Signed NB Deviance SVD
-        nb_raw = exact_nb_deviance_svd(row, col, val_eff, N_full, G_act, theta_g, K_star, seed=self.seed)
+        # 3. Pass 2: Globally centered Anscombe-NB SVD with exact post-selection 1-draw NB null -> K*
+        spec_raw = anscombe_nb_svd(
+            row, col, val_eff, b_idx, B, N_full, G_act, theta_g, compute_null=True, K_fixed=None, seed=self.seed
+        )
+        K_star = spec_raw["K_star"]
+        K_raw = spec_raw["K_raw"]
 
-        # 5. Joint (Z_NB, log L) PU-Calibrated Bayes Doublet Detection
-        dbl = score_doublets_nb_pu(row, col, val_eff, nb_raw, b_idx, B, G_act, seed=self.seed)
+        # 4. Geometric-Mean Bayes PU Doublet Detection on frozen Anscombe-NB basis
+        dbl = score_doublets_nb_pu(row, col, val_eff, spec_raw, b_idx, B, G_act, seed=self.seed)
         doublet_prob = dbl["doublet_prob"]
         singlet_w = (1.0 - doublet_prob).clamp(min=0.05)
 
-        # 6. JSD-Merged Lineage Spike-and-Slab Sparse Ambient Decontamination
-        state_nb = fast_kmeans_anchors(nb_raw["Z"], M_micro, seed=self.seed)
-        M_nb = int(state_nb.max().item()) + 1
+        # 5. Deterministic JSD-Merged Lineage Spike-and-Slab Sparse Ambient Decontamination
+        Z_for_amb = (
+            batch_unique_safe_align(spec_raw["Z"], b_idx, singlet_w, B, n_rounds=3, seed=self.seed)
+            if B > 1
+            else spec_raw["Z"]
+        )
+        state_amb = fast_kmeans_anchors(Z_for_amb, M_micro, seed=self.seed)
+        M_amb = int(state_amb.max().item()) + 1
         amb = decontaminate_ambient_spike_slab(
-            row, col, val_eff, state_nb, singlet_w, b_idx, L_eff, theta_g, M_nb, B, G_act,
+            row, col, val_eff, state_amb, singlet_w, b_idx, L_eff, theta_g, M_amb, B, G_act,
             empty_profile=ep_act, n_em=6,
         )
+        del Z_for_amb
         x_cell_eff = amb["x_cell_nz"]
         rho_i = (amb["a"] / (amb["a"] + amb["s"]).clamp(min=1e-8)).detach().cpu().numpy()
 
-        # 7. Refresh Signed NB Deviance SVD on decontaminated counts when non-trivial ambient was removed
-        if float(np.median(rho_i)) > 0.003:
+        # 6. Refresh Anscombe-NB SVD on decontaminated counts on single-batch data when non-trivial ambient was removed
+        if B == 1 and float(np.median(rho_i)) > 0.003:
             nz_keep = x_cell_eff > 1e-6
             if int(nz_keep.sum().item()) > N_full:
-                nb_clean = exact_nb_deviance_svd(
-                    row[nz_keep], col[nz_keep], x_cell_eff[nz_keep], N_full, G_act, theta_g, K_star, seed=self.seed
+                spec_clean = anscombe_nb_svd(
+                    row[nz_keep], col[nz_keep], x_cell_eff[nz_keep], b_idx, B, N_full, G_act, theta_g,
+                    compute_null=False, K_fixed=K_star, seed=self.seed,
                 )
             else:
-                nb_clean = nb_raw
+                spec_clean = spec_raw
         else:
-            nb_clean = nb_raw
+            spec_clean = spec_raw
 
-        # 8. Batch-Unique-Safe Shared-State EB Cross-Batch Alignment in Z_NB
+        # 7. Exact Block-Coordinate Z_orig Ridge-Intercept Cross-Batch Alignment (weighted by singlet_w)
         Z_final = (
-            batch_unique_safe_align(nb_clean["Z"], b_idx, singlet_w, B, n_rounds=8, seed=self.seed)
+            batch_unique_safe_align(spec_clean["Z"], b_idx, singlet_w, B, n_rounds=10, seed=self.seed)
             if B > 1
-            else nb_clean["Z"]
+            else spec_clean["Z"]
         )
 
         # Map cleaned sparse counts & theta back to full G_full dimensions
@@ -242,8 +245,8 @@ class Meniscus:
         theta_full = np.full(G_full, float(torch.median(theta_g).item()), dtype=np.float32)
         theta_full[active_genes] = theta_g.detach().cpu().numpy()
 
-        # Freeze reference state for zero-drift online transform(X_new)
-        self.nb_state_ = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in nb_clean.items()}
+        # Freeze reference state for exact zero-drift online transform(X_new)
+        self.spec_state_ = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in spec_clean.items()}
         self.active_genes_ = active_genes
         self.n_vars_full_ = G_full
         self.var_names_ = np.asarray(adata.var_names, dtype=str) if is_ad else None
@@ -252,9 +255,11 @@ class Meniscus:
         self.phi_b_ = phi_b.detach().cpu().numpy().astype(np.float32)
         self.p_amb_ = amb["p_amb"].detach()
         self.K_star_ = K_star
+        self.K_raw_ = K_raw
         self.M_lin_ = amb["M_lin"]
         self.Z_ref_ = Z_final.detach()
         self.batch_idx_fit_ = batch_idx_np
+        self.batch_label_map_ = batch_lmap
         self.fitted_ = True
 
         Z_np = Z_final.detach().cpu().numpy().astype(np.float32)
@@ -272,6 +277,8 @@ class Meniscus:
             adata.var["meniscus_theta"] = theta_full
             adata.uns["meniscus"] = {
                 "K_star": int(K_star),
+                "K_raw": int(K_raw),
+                "n_selected_genes": int(spec_raw["n_selected_genes"]),
                 "M_lin": int(amb["M_lin"]),
                 "phi_b": self.phi_b_.tolist(),
                 "pi_d_batch": dbl["pi_d_batch"].detach().cpu().numpy().tolist(),
@@ -289,6 +296,8 @@ class Meniscus:
             "theta_g": theta_full,
             "phi_b": self.phi_b_,
             "K_star": int(K_star),
+            "K_raw": int(K_raw),
+            "n_selected_genes": int(spec_raw["n_selected_genes"]),
             "M_lin": int(amb["M_lin"]),
         }
 
@@ -299,22 +308,7 @@ class Meniscus:
         unseen_batch: bool = False,
         copy: bool = False,
     ) -> Any:
-        """Zero-drift online projection of unseen cells onto the frozen reference basis.
-
-        Parameters
-        ----------
-        data_new : AnnData or scipy.sparse matrix
-            Query count matrix with the same gene order as ``fit_transform``.
-        layer : str, optional
-            AnnData layer containing raw counts.
-        unseen_batch : bool, default=False
-            If False (default, composition-safe), projects using the frozen reference gene
-            baseline ``p_glob`` and column mean, preserving exact placement even for single-cell-type
-            or skewed queries. Set True only when projecting a large, composition-matched cohort
-            from a new batch/protocol whose global gene capture shift should be removed.
-        copy : bool, default=False
-            If True and ``data_new`` is an AnnData, return a copy.
-        """
+        """Composition-safe zero-drift online projection onto the frozen Anscombe-NB basis."""
         if not self.fitted_:
             raise RuntimeError("Meniscus instance is not fitted yet. Call fit_transform first.")
 
@@ -345,8 +339,8 @@ class Meniscus:
         phi_q = estimate_batch_pcr_factor(row, col, val_raw, b_zero, 1, N, G_act)[0]
         val_eff = val_raw / phi_q
 
-        Z_q, _ = project_nb_deviance_frozen(
-            row, col, val_eff, N, self.nb_state_, recenter_cohort=bool(unseen_batch)
+        Z_q, _ = project_anscombe_nb_frozen(
+            row, col, val_eff, N, self.spec_state_, recenter_cohort=bool(unseen_batch)
         )
         d_q, _ = gpu_batched_knn(Z_q, self.Z_ref_, k=min(15, self.Z_ref_.shape[0]))
         ood_score = d_q.mean(dim=1).detach().cpu().numpy().astype(np.float32)
@@ -379,19 +373,29 @@ class Meniscus:
             X_in = data.layers[layer] if layer is not None else data.X
             X_csr = _to_clean_csr(X_in)
             Z_use = data.obsm["X_meniscus"] if Z is None else Z
-            if batch_idx is None and batch_key is not None:
-                b_np = _normalize_batch_idx(data.obs[batch_key].astype(str).to_numpy(), X_csr.shape[0])
-            elif batch_idx is not None:
-                b_np = _normalize_batch_idx(batch_idx, X_csr.shape[0])
-            else:
-                b_np = self.batch_idx_fit_ if X_csr.shape[0] == len(self.batch_idx_fit_) else np.zeros(X_csr.shape[0], dtype=np.int64)
+            raw_b = data.obs[batch_key].astype(str).to_numpy() if (batch_idx is None and batch_key is not None) else batch_idx
         else:
             X_csr = _to_clean_csr(data)
             Z_use = self.Z_ref_.detach().cpu().numpy() if Z is None else Z
-            if batch_idx is not None:
-                b_np = _normalize_batch_idx(batch_idx, X_csr.shape[0])
-            else:
-                b_np = self.batch_idx_fit_ if X_csr.shape[0] == len(self.batch_idx_fit_) else np.zeros(X_csr.shape[0], dtype=np.int64)
+            raw_b = batch_idx
+
+        phi_use = None
+        if raw_b is not None:
+            raw_arr = np.asarray(raw_b)
+            b_np, sub_map = _normalize_batch_idx(raw_arr, X_csr.shape[0], return_map=True)
+            if self.batch_label_map_ is not None and sub_map is not None:
+                # Map each subset batch code to its exact fitted PCR amplification factor phi_b!
+                phi_arr = np.ones(len(sub_map), dtype=np.float32)
+                for lbl, sub_code in sub_map.items():
+                    if lbl in self.batch_label_map_:
+                        phi_arr[sub_code] = self.phi_b_[self.batch_label_map_[lbl]]
+                    elif str(lbl) in self.batch_label_map_:
+                        phi_arr[sub_code] = self.phi_b_[self.batch_label_map_[str(lbl)]]
+                phi_use = phi_arr
+        else:
+            b_np = self.batch_idx_fit_ if X_csr.shape[0] == len(self.batch_idx_fit_) else np.zeros(X_csr.shape[0], dtype=np.int64)
+            if int(b_np.max()) < len(self.phi_b_):
+                phi_use = self.phi_b_
 
         if X_csr.shape[1] != self.n_vars_full_:
             raise ValueError(f"Expected {self.n_vars_full_} genes matching fit_transform, got {X_csr.shape[1]}")
@@ -399,7 +403,6 @@ class Meniscus:
             if not np.array_equal(np.asarray(data.var_names, dtype=str), self.var_names_):
                 raise ValueError("AnnData var_names do not match fit_transform gene order; align genes first.")
 
-        phi_use = self.phi_b_ if int(b_np.max()) < len(self.phi_b_) else None
         return denoise_adaptive_manifold_eb(
             X_csr,
             np.asarray(Z_use, dtype=np.float32),

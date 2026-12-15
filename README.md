@@ -1,5 +1,7 @@
 # Meniscus
 
+[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/meniscus/blob/main/paper/MENISCUS.pdf)
+
 **Unified count-physics preprocessing for single-cell RNA sequencing with zero-tuning defaults.**
 
 `Meniscus` replaces the fragmented four-tool single-cell preprocessing chain — `SoupX`/`CellBender` (ambient RNA decontamination), `Scrublet`/`DoubletFinder` (doublet detection), `normalize_total -> log1p -> HVG -> PCA` (heuristic variance transformation), and `scVI`/`MAGIC` (latent integration and count denoising) — with **one unified Negative Binomial count-physics model** that runs in **seconds on GPU** (and 31 seconds on CPU for 50,000 synthetic sparse cells), scaling up to **412,000 real-density 10x PBMC cells (869M nonzeros) in 56 seconds** on an 80 GB GPU.

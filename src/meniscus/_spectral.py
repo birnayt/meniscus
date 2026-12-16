@@ -1,4 +1,4 @@
-"""Spectral count-physics core for Meniscus v0.4.0.
+"""Spectral count-physics core for Meniscus v0.5.0.
 
 Implements:
   1. Per-batch technical PCR-amplification factor phi_b = max(1, Fano_q25(b))

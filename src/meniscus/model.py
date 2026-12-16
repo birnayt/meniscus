@@ -1,4 +1,4 @@
-"""Public Meniscus v0.4.0 estimator supporting both AnnData and scipy.sparse inputs."""
+"""Public Meniscus v0.5.0 estimator supporting both AnnData and scipy.sparse inputs."""
 from __future__ import annotations
 
 import math
@@ -190,7 +190,7 @@ class Meniscus:
         K_star = spec_raw["K_star"]
         K_raw = spec_raw["K_raw"]
 
-        # 4. Poisson-thinned BMA-EM Bayes PU Doublet Detection on frozen Anscombe-NB basis
+        # 4. Count-physics concave fixed-point Bayes PU Doublet Detection on frozen Anscombe-NB basis
         dbl = score_doublets_nb_pu(row, col, val_eff, spec_raw, b_idx, B, G_act, seed=self.seed)
         doublet_prob = dbl["doublet_prob"]
         singlet_w = (1.0 - doublet_prob).clamp(min=0.05)
@@ -205,7 +205,7 @@ class Meniscus:
         M_amb = int(state_amb.max().item()) + 1
         amb = decontaminate_ambient_spike_slab(
             row, col, val_eff, state_amb, singlet_w, b_idx, L_eff, theta_g, M_amb, B, G_act,
-            empty_profile=ep_act, n_em=6,
+            empty_profile=ep_act, phi_b=phi_b, n_em=6,
         )
         del Z_for_amb
         x_cell_eff = amb["x_cell_nz"]

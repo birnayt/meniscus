@@ -1,4 +1,4 @@
-"""Continuous Empirical-Bayes Spike-and-Slab sparse ambient RNA decontamination."""
+"""Continuous Empirical-Bayes Hurdle-NB Spike-and-Slab sparse ambient RNA decontamination."""
 from __future__ import annotations
 
 import math
@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 
-def merge_states_by_bic_jsd(
+def merge_states_by_chi2_jsd(
     row: torch.Tensor,
     col: torch.Tensor,
     val_eff: torch.Tensor,
@@ -15,7 +15,7 @@ def merge_states_by_bic_jsd(
     M: int,
     G: int,
 ):
-    """Merge micro-states using sampling-noise-scaled multinomial BIC (G-test) on JSD."""
+    """Merge micro-states via equal-weight JSD excess above finite-sample chi-squared null plus 0.025 nats floor."""
     device = val_eff.device
     nnz = row.numel()
     chunk = 16_000_000
@@ -46,9 +46,9 @@ def merge_states_by_bic_jsd(
         p2 = (c2 + 1e-6) / (L2 + 1e-6 * len(c2))
         mid = 0.5 * (p1 + p2)
         d = float(0.5 * (np.sum(p1 * np.log(p1 / mid)) + np.sum(p2 * np.log(p2 / mid))))
-        g_eff = float(np.sum((c1 + c2) >= 5.0))
-        jsd_null = (g_eff * math.log(max(L1 + L2, 2.0))) / max(2.0 * (L1 + L2), 2.0)
-        return d - (jsd_null + 0.03)
+        df = max(float(np.sum((c1 + c2) >= 5.0)) - 1.0, 1.0)
+        jsd_null = (df + 3.0 * math.sqrt(2.0 * df)) / max(2.0 * (L1 + L2), 2.0)
+        return d - (jsd_null + 0.025)
 
     while len(groups) > 1:
         best_ex = 1e9
@@ -75,6 +75,10 @@ def merge_states_by_bic_jsd(
     return map_t[state_idx], len(groups)
 
 
+# Backward-compatible alias
+merge_states_by_bic_jsd = merge_states_by_chi2_jsd
+
+
 def decontaminate_ambient_spike_slab(
     row: torch.Tensor,
     col: torch.Tensor,
@@ -88,15 +92,16 @@ def decontaminate_ambient_spike_slab(
     B: int,
     G: int,
     empty_profile: np.ndarray | None = None,
+    phi_b: torch.Tensor | None = None,
     n_em: int = 6,
 ):
-    """Unified continuous Spike-and-Slab ambient decontamination (empty prior or de novo prior).
+    """Unified continuous Hurdle-NB Spike-and-Slab ambient decontamination.
 
-    Both modes execute the same continuous Spike-and-Slab EM estimator (in empty-droplet
-    mode, posterior Quasi-Poisson BIC averages the empirical empty profile with the
-    inferred lysis mixture; in de novo mode, the lysis mixture updates p_amb directly)
-    with continuous evidence shrinkage (no coded abstention gates) and exact sparsity
-    preservation (0 -> 0 identically).
+    Uses the exact Poisson-Jensen binary-detection likelihood (1 - exp(-phi_b * lam_amb),
+    robust to stray outlier droplets in small clusters) paired smoothly with the saturated
+    NB count-sum likelihood (weighted by q_amb^2), pure Gamma-Poisson posterior shrinkage,
+    Quasi-Poisson BIC averaging in empty-droplet mode, and exact Law-of-Total-Expectation
+    sparsity-preserving thinning (0 -> 0 identically).
     """
     device = val_eff.device
     N = L_eff.shape[0]
@@ -128,7 +133,7 @@ def decontaminate_ambient_spike_slab(
         p_amb = p_bulk + 1e-10
         p_amb = p_amb / p_amb.sum(dim=1, keepdim=True)
 
-    lin_idx, M_lin = merge_states_by_bic_jsd(row, col, val_eff, state_idx, singlet_w, M, G)
+    lin_idx, M_lin = merge_states_by_chi2_jsd(row, col, val_eff, state_idx, singlet_w, M, G)
 
     a = torch.zeros(N, dtype=torch.float32, device=device)
     s = L_eff.clone().clamp(min=1.0)
@@ -141,6 +146,7 @@ def decontaminate_ambient_spike_slab(
         cb = lin_idx[idx_b]
         wb = singlet_w[idx_b].clamp(min=1e-4)
         Lb = L_eff[idx_b]
+        phi_val = float(phi_b[b].item()) if phi_b is not None else 1.0
 
         N_bc = torch.zeros(M_lin, dtype=torch.float32, device=device)
         N_bc.scatter_add_(0, cb, wb)
@@ -149,6 +155,7 @@ def decontaminate_ambient_spike_slab(
         w_lin = N_bc / (N_bc + 10.0)
 
         Y_cg = torch.zeros((M_lin, G), dtype=torch.float32, device=device)
+        D_cg = torch.zeros((M_lin, G), dtype=torch.float32, device=device)
         for s0 in range(0, nnz, chunk):
             e0 = min(nnz, s0 + chunk)
             r_s = row[s0:e0].long()
@@ -157,15 +164,18 @@ def decontaminate_ambient_spike_slab(
                 continue
             r_b = r_s[mb]
             c_b = col[s0:e0][mb].long()
-            Y_cg.view(-1).scatter_add_(0, lin_idx[r_b] * G + c_b, val_eff[s0:e0][mb] * singlet_w[r_b])
+            sw_b = singlet_w[r_b]
+            flat = lin_idx[r_b] * G + c_b
+            Y_cg.view(-1).scatter_add_(0, flat, val_eff[s0:e0][mb] * sw_b)
+            D_cg.view(-1).scatter_add_(0, flat, sw_b)
 
         P_raw = Y_cg / L_bc.clamp(min=1.0)[:, None]
         g_tot_b = Y_cg.sum(dim=0)
         w_gene = g_tot_b / (g_tot_b + 15.0)
         p_amb_b = p_amb[b].clone()
         mean_L_c = L_bc / N_bc.clamp(min=1.0)
+        d_hat = (D_cg / N_bc.clamp(min=1.0)[:, None]).clamp(1e-7, 1.0 - 1e-7)
 
-        # Continuous depletion-based silence prior (exact 0 when P_raw == P_ref, smooth up to high ambient fractions)
         r_dep = (p_amb_b[None, :] / P_raw.clamp(min=1e-10) - 1.0).clamp(min=0.0)
         pi_sil_raw = ((r_dep / (r_dep + 1.5)) ** 2) * w_gene[None, :]
         pi_sil_cl = pi_sil_raw.clamp(1e-6, 1.0 - 1e-6)
@@ -181,24 +191,30 @@ def decontaminate_ambient_spike_slab(
         th_row = theta_g[None, :].clamp(min=1.0)
 
         for _ in range(n_em):
-            mu_amb_cg = (N_bc[:, None] * a_bar_c[:, None] * p_amb_b[None, :]).clamp(min=1e-8)
+            lam_amb = (a_bar_c[:, None] * p_amb_b[None, :]).clamp(min=1e-8)
+            # Exact raw-count Poisson detection upper bound (Jensen's inequality across all NB dispersions)
+            q_amb = (1.0 - torch.exp(-(phi_val * lam_amb))).clamp(1e-7, 1.0 - 1e-7)
+            ll_det = torch.where(
+                d_hat > q_amb,
+                D_cg * torch.log(d_hat / q_amb)
+                + (N_bc[:, None] - D_cg).clamp(min=0.0) * torch.log((1.0 - d_hat) / (1.0 - q_amb)),
+                torch.zeros_like(D_cg),
+            )
+            mu_amb_cg = (N_bc[:, None] * lam_amb).clamp(min=1e-8)
             eff_th = (N_bc[:, None] * torch.minimum(th_row, torch.full_like(th_row, 2.0))).clamp(min=2.0)
-            pos_ex = Y_cg > mu_amb_cg
-            ll_gain = torch.where(
-                pos_ex,
+            ll_cnt = torch.where(
+                Y_cg > mu_amb_cg,
                 Y_cg * torch.log((Y_cg / mu_amb_cg).clamp(min=1.0))
                 - (Y_cg + eff_th) * torch.log(((Y_cg + eff_th) / (mu_amb_cg + eff_th)).clamp(min=1.0)),
                 torch.zeros_like(Y_cg),
             )
+            ll_gain = ll_det + (q_amb * q_amb) * ll_cnt
             q_sil = torch.sigmoid((log_prior_odds + bic_pen + 1.5 - ll_gain).clamp(-20.0, 20.0)) * (r_dep / (r_dep + 0.5))
 
             num_c = (q_sil * Y_cg).sum(dim=1)
             den_c = (N_bc[:, None] * q_sil * p_amb_b[None, :]).sum(dim=1)
-            # Unbiased ambient rate on silent genes, smoothly shrunk toward 0 when effective silent
-            # cell-equivalent evidence den_c = sum(N_bc * q_sil * p_amb) is small.
-            w_ev = (den_c * den_c) / (den_c * den_c + 8.0 * 8.0)
-            a_mle = w_ev * (num_c / (den_c + 1.0))
-            w_sh = den_c / (den_c + 20.0)
+            a_mle = num_c / (den_c + 1.0)
+            w_sh = den_c / (den_c + 5.0)
             a_shared = float(((w_lin * N_bc * a_mle).sum() / (w_lin * N_bc).sum().clamp(min=1e-6)).item())
             a_bar_c = torch.minimum((w_sh * a_mle + (1.0 - w_sh) * a_shared).clamp(min=0.0), 0.85 * mean_L_c)
 
@@ -230,7 +246,7 @@ def decontaminate_ambient_spike_slab(
                         dev_l = float((2.0 * (torch.where(nz_y, y_w * torch.log((y_w / mu_l).clamp(min=1e-12)), torch.zeros_like(y_w)) - (y_w - mu_l))).sum().item())
                         n_eff_g = max(float(w_sil_g.sum().item()), 2.0)
                         phi_sil = max(1.0, dev_l / max(n_eff_g - float(M_lin), 1.0))
-                        delta_bic = (dev_e - dev_l) / phi_sil - float(max(M_lin - 1, 1)) * math.log(n_eff_g)
+                        delta_bic = (dev_e - dev_l) / phi_sil - float(max(M_lin - 1, 1)) * math.log(max(float(ys.item()), 2.0))
                         w_data = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, 0.5 * delta_bic))))
                         p_amb_b = (1.0 - w_data) * p_emp_all[b] + w_data * p_lysis
                         p_amb_b = p_amb_b / p_amb_b.sum().clamp(min=1e-12)
@@ -284,8 +300,10 @@ def decontaminate_ambient_spike_slab(
         a[idx_b] = a_b
         s[idx_b] = (Lb - a_b).clamp(min=1.0)
 
-        Y_endo_cg = (Y_cg - N_bc[:, None] * a_bar_c[:, None] * p_amb_b[None, :]).clamp(min=0.0) * (1.0 - q_sil)
-        P_endo_cg = Y_endo_cg / Y_endo_cg.sum(dim=1, keepdim=True).clamp(min=1.0)
+        # Exact Law-of-Total-Expectation posterior thinning under Spike-and-Slab:
+        #   E[X_endo | X] = (1 - q_sil) * X * mu_slab / (mu_slab + mu_amb)
+        Y_slab_cg = (Y_cg - N_bc[:, None] * a_bar_c[:, None] * p_amb_b[None, :]).clamp(min=0.0)
+        P_slab_cg = Y_slab_cg / Y_slab_cg.sum(dim=1, keepdim=True).clamp(min=1.0)
         for s0 in range(0, nnz, chunk):
             e0 = min(nnz, s0 + chunk)
             r_s = row[s0:e0].long()
@@ -294,9 +312,10 @@ def decontaminate_ambient_spike_slab(
                 continue
             r_b = r_s[mb]
             c_b = col[s0:e0][mb].long()
-            mu_e = s[r_b] * P_endo_cg[lin_idx[r_b], c_b]
+            lb_c = lin_idx[r_b]
+            mu_e = s[r_b] * P_slab_cg[lb_c, c_b]
             mu_a = a[r_b] * p_amb_b[c_b]
-            frac = (mu_e / (mu_e + mu_a).clamp(min=1e-12)).clamp(0.0, 1.0)
+            frac = ((1.0 - q_sil[lb_c, c_b]) * (mu_e / (mu_e + mu_a).clamp(min=1e-12))).clamp(0.0, 1.0)
             x_cell_nz[s0:e0][mb] = val_eff[s0:e0][mb] * frac
 
     return {"x_cell_nz": x_cell_nz, "a": a, "s": s, "p_amb": p_amb, "M_lin": M_lin}

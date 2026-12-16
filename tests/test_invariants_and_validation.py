@@ -347,3 +347,39 @@ def test_denoise_single_batch_preserves_phi_and_rejects_unseen_batch():
     assert np.allclose(mu_i, mu_s, atol=1e-4)
     with pytest.raises(ValueError):
         m2.denoise(X, batch_idx=np.array(["unseen_batch"] * N), Z=o2["Z"])
+
+
+def test_high_depth_overdispersed_nb_noise_low_false_doublets():
+    """High-depth overdispersed wide-depth NB noise (L=3000, G=1500, theta=5, sigma=0.7) must keep false doublets <= 3%."""
+    rng = np.random.default_rng(102)
+    N, G = 1500, 1500
+    p0 = rng.dirichlet(np.ones(G) * 0.5)
+    L_i = rng.lognormal(np.log(3000.0), 0.7, size=N)
+    X = sp.csr_matrix(rng.poisson(L_i[:, None] * p0[None, :] * rng.gamma(5.0, 0.2, size=(N, G))).astype(np.float32))
+    out = Meniscus(device="cpu", seed=0).fit_transform(X)
+    assert out["K_raw"] <= 2, f"Expected high-depth NB noise K_raw <= 2, got {out['K_raw']}"
+    assert float(out["predicted_doublet"].mean()) <= 0.03, (
+        f"Expected <= 3% false doublets at L=3000, got {out['predicted_doublet'].mean():.3f}"
+    )
+
+
+def test_cycling_singlet_2x_rna_low_false_positive_rate():
+    """2x-RNA cycling singlets (single cell type scaled 2x + cycling genes) must stay <= 5% false doublet rate."""
+    rng = np.random.default_rng(111)
+    N_base, G = 900, 360
+    types = rng.integers(0, 3, size=N_base)
+    p = np.full((3, G), 0.05)
+    for t in range(3):
+        p[t, t * 80 : (t + 1) * 80] = 5.0
+    p /= p.sum(axis=1, keepdims=True)
+    L = rng.lognormal(np.log(1000.0), 0.2, size=N_base)
+    X0 = sp.csr_matrix(rng.poisson(L[:, None] * p[types]).astype(np.float32))
+    t0_idx = np.where(types == 0)[0]
+    X_cyc = sp.hstack([X0[rng.choice(t0_idx, 100)] * 2.0, sp.csr_matrix(rng.poisson(4.0, size=(100, 15)).astype(np.float32))], format="csr")
+    X_base = sp.hstack([X0, sp.csr_matrix((N_base, 15), dtype=np.float32)], format="csr")
+    t1_idx = np.where(types == 1)[0]
+    X_dbl = sp.hstack([X0[rng.choice(t0_idx, 60)] + X0[rng.choice(t1_idx, 60)], sp.csr_matrix((60, 15), dtype=np.float32)], format="csr")
+    X_all = sp.vstack([X_base, X_cyc, X_dbl], format="csr")
+    out = Meniscus(device="cpu", seed=0).fit_transform(X_all)
+    cyc_fpr = float(out["predicted_doublet"][N_base : N_base + 100].mean())
+    assert cyc_fpr <= 0.05, f"Expected cycling singlet FPR <= 5%, got {cyc_fpr:.3f}"

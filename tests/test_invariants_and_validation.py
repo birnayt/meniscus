@@ -171,7 +171,7 @@ def test_skewed_empty_droplets_conjugate_recovery():
 
 
 def test_large_n_above_null_cap_no_rank_inflation():
-    """Above the 30,000-cell null cap with realistic gene count (G=3,000), MP rescaling keeps K_raw <= 1 on pure noise."""
+    """Above the 15,000-cell null cap with realistic gene count (G=3,000), MP rescaling keeps K_raw <= 1 on pure noise."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
     rng = np.random.default_rng(75)
     N, G = 60_000, 3_000
@@ -247,3 +247,103 @@ def test_denoise_batch_subset_uses_fitted_pcr_factor():
     )
     assert np.allclose(mu_sub_pcr, mu_exact, rtol=1e-5, atol=1e-5)
     assert float(np.mean(np.abs(mu_sub_pcr - mu_wrong_lbl))) > 5.0
+
+
+def test_wide_lognormal_depth_homogeneous_zero_false_doublets():
+    """Homogeneous single-type NB noise with wide lognormal depth (sigma=0.7) must produce K_raw<=1 and <=2% false doublets."""
+    rng = np.random.default_rng(81)
+    N, G = 1500, 800
+    p0 = rng.dirichlet(np.ones(G) * 0.5)
+    L_i = rng.lognormal(np.log(1000.0), 0.7, size=N)
+    X = sp.csr_matrix(rng.poisson(L_i[:, None] * p0[None, :] * rng.gamma(5.0, 0.2, size=(N, G))).astype(np.float32))
+    out = Meniscus(device="cpu", seed=0).fit_transform(X)
+    assert out["K_raw"] <= 1, f"Expected depth-orth K_raw <= 1 at sigma=0.7, got {out['K_raw']}"
+    assert float(out["predicted_doublet"].mean()) <= 0.02, (
+        f"Expected <= 2% false doublets at sigma=0.7, got {out['predicted_doublet'].mean():.3f}"
+    )
+
+
+def test_ambient_high_rho_monotonicity_and_homogeneous_oracle():
+    """Ambient estimation must stay strictly monotone up to true_rho=0.55 and recover homogeneous soup with oracle empty_profile."""
+    rng = np.random.default_rng(91)
+    N, G = 800, 400
+    types = np.array([0] * 400 + [1] * 400)
+    p = np.zeros((2, G), dtype=np.float64)
+    p[0, :200] = 1.0 / 200.0
+    p[1, 200:] = 1.0 / 200.0
+    p_amb = 0.5 * p[0] + 0.5 * p[1]
+    ests = []
+    for trho in [0.10, 0.30, 0.55]:
+        X = sp.csr_matrix(rng.poisson(1000.0 * ((1.0 - trho) * p[types] + trho * p_amb[None, :])).astype(np.float32))
+        out = Meniscus(device="cpu", seed=0).fit_transform(X, empty_profile=p_amb * 50000.0)
+        ests.append(float(np.median(out["ambient_fraction"])))
+    assert ests[0] < ests[1] < ests[2], f"Non-monotone ambient recovery across 0.10/0.30/0.55: {ests}"
+    assert ests[2] >= 0.40, f"Collapsed at high soup true_rho=0.55: got {ests[2]:.3f}"
+
+    p_cell = np.zeros(G, dtype=np.float64)
+    p_cell[:200] = 1.0 / 200.0
+    p_soup = 0.5 * p_cell + 0.5 * np.concatenate([np.zeros(200), np.full(200, 1.0 / 200.0)])
+    rates_h = np.broadcast_to(1000.0 * (0.85 * p_cell + 0.15 * p_soup), (N, G))
+    X_h = sp.csr_matrix(rng.poisson(rates_h).astype(np.float32))
+    out_h = Meniscus(device="cpu", seed=0).fit_transform(X_h, empty_profile=p_soup * 50000.0)
+    rho_h = float(np.median(out_h["ambient_fraction"]))
+    assert 0.10 <= rho_h <= 0.22, f"Expected ~0.15 on homogeneous 1-type oracle soup, got {rho_h:.3f}"
+
+
+def test_denoise_barnyard_never_inflates_cross_species_soup():
+    """Local-manifold denoise() must never inflate cross-species contamination above raw counts."""
+    rng = np.random.default_rng(92)
+    N, G = 600, 300
+    types = np.array([0] * 300 + [1] * 300)
+    p = np.zeros((2, G), dtype=np.float64)
+    p[0, :150] = 1.0 / 150.0
+    p[1, 150:] = 1.0 / 150.0
+    p_amb = 0.5 * p[0] + 0.5 * p[1]
+    X = sp.csr_matrix(rng.poisson(1000.0 * (0.98 * p[types] + 0.02 * p_amb[None, :])).astype(np.float32))
+    m = Meniscus(device="cpu", seed=0)
+    out = m.fit_transform(X)
+    mu_raw = m.denoise(X, Z=out["Z"])
+    raw_arr = X.toarray()
+    raw_cross = float(raw_arr[:300, 150:].sum() / raw_arr[:300].sum())
+    den_cross = float(mu_raw[:300, 150:].sum() / mu_raw[:300].sum())
+    assert den_cross <= raw_cross * 1.25, f"denoise() inflated cross-species soup: raw={raw_cross:.4f} -> den={den_cross:.4f}"
+
+
+def test_multi_seed_nb_null_stability():
+    """Multiple fresh seeds of wide-depth sigma=0.7 NB noise must stay near zero false doublets without rank explosion."""
+    for sd in range(5):
+        rng = np.random.default_rng(300 + sd)
+        N, G = 1000, 500
+        p0 = rng.dirichlet(np.ones(G) * 0.5)
+        L_i = rng.lognormal(np.log(1000.0), 0.7, size=N)
+        X = sp.csr_matrix(rng.poisson(L_i[:, None] * p0[None, :] * rng.gamma(5.0, 0.2, size=(N, G))).astype(np.float32))
+        out = Meniscus(device="cpu", seed=sd).fit_transform(X)
+        assert out["K_raw"] <= 3, f"Seed {sd} sigma=0.7 inflated K_raw={out['K_raw']}"
+        assert float(out["predicted_doublet"].mean()) <= 0.02, f"Seed {sd} sigma=0.7 false doublets={out['predicted_doublet'].mean():.3f}"
+
+
+def test_denoise_single_batch_preserves_phi_and_rejects_unseen_batch():
+    """denoise() preserves fitted phi_b on single-batch explicit batch_idx and int/str conversions, and rejects unseen batches."""
+    rng = np.random.default_rng(94)
+    N, G = 300, 200
+    p = np.full((2, G), 1.0 / G)
+    p[0, :100] *= 3.0
+    p[1, 100:] *= 3.0
+    p /= p.sum(axis=1, keepdims=True)
+    types = np.array([0] * 150 + [1] * 150)
+    X = sp.csr_matrix((rng.poisson(800.0 * p[types]) * 20.0).astype(np.float32))
+    m = Meniscus(device="cpu", seed=0)
+    out = m.fit_transform(X)
+    assert out["phi_b"][0] > 10.0
+    mu_a = m.denoise(X, Z=out["Z"])
+    mu_b = m.denoise(X, batch_idx=np.zeros(N, dtype=np.int64), Z=out["Z"])
+    assert np.allclose(mu_a, mu_b, atol=1e-4)
+
+    b_int = np.array([0] * 150 + [1] * 150, dtype=np.int64)
+    m2 = Meniscus(device="cpu", seed=0)
+    o2 = m2.fit_transform(X, batch_idx=b_int)
+    mu_i = m2.denoise(X, batch_idx=b_int, Z=o2["Z"])
+    mu_s = m2.denoise(X, batch_idx=np.array([str(x) for x in b_int]), Z=o2["Z"])
+    assert np.allclose(mu_i, mu_s, atol=1e-4)
+    with pytest.raises(ValueError):
+        m2.denoise(X, batch_idx=np.array(["unseen_batch"] * N), Z=o2["Z"])

@@ -1,4 +1,4 @@
-"""Adaptive-manifold hierarchical Dirichlet-Multinomial + Gamma-Poisson EB count denoiser."""
+"""Adaptive-manifold Gamma-Poisson conjugate Empirical-Bayes count denoiser."""
 from __future__ import annotations
 
 import math
@@ -18,7 +18,12 @@ def denoise_adaptive_manifold_eb(
     phi_b: np.ndarray | None = None,
     return_sparse_operator: bool = False,
 ) -> np.ndarray | tuple[sp.csr_matrix, np.ndarray]:
-    """Compute exact Gamma-Poisson conjugate Empirical-Bayes denoised expression rates."""
+    """Compute local-manifold Gamma-Poisson conjugate Empirical-Bayes denoised expression rates.
+
+    Uses strictly the cell's adaptive two-step manifold neighborhood X_nbr / L_nbr as the
+    empirical-Bayes prior rate (never shrinking toward the mixed global batch bulk, which
+    prevents leaking cross-lineage or cross-species expression onto non-expressed genes).
+    """
     N, G = X_csr.shape
     if Z_emb.shape[0] != N:
         raise ValueError(f"Z length ({Z_emb.shape[0]}) does not match X n_obs ({N})")
@@ -39,7 +44,6 @@ def denoise_adaptive_manifold_eb(
     if return_sparse_operator:
         return P_2, np.asarray(X_csr.sum(axis=1)).ravel()
 
-    # Work on effective molecule scale X_eff = X / phi_b so Gamma-Poisson shrinkage is scale-consistent across UMI & reads!
     if phi_b is not None:
         phi_cell = np.maximum(phi_b[batch_idx].astype(np.float64), 1.0)
         X_eff_csr = sp.diags(1.0 / phi_cell) @ X_csr
@@ -52,21 +56,11 @@ def denoise_adaptive_manifold_eb(
     L_nbr = np.maximum(P_2 @ L_safe, 1.0)
     X_nbr = (P_2 @ X_eff_csr).toarray().astype(np.float64)
 
-    B = int(batch_idx.max()) + 1 if N > 0 else 1
-    p_bar = np.zeros((B, G), dtype=np.float64)
-    for b in range(B):
-        mb = (batch_idx == b)
-        if not np.any(mb):
-            continue
-        tot_b = float(L_safe[mb].sum())
-        p_bar[b] = np.asarray(X_eff_csr[mb].sum(axis=0)).ravel().astype(np.float64) / max(tot_b, 1.0)
-
-    alpha_0 = float(np.median(L_safe))
-    p_prior = (X_nbr + alpha_0 * p_bar[batch_idx]) / (L_nbr[:, None] + alpha_0)
+    # Strictly local manifold prior rate (zero global batch-bulk shrinkage!)
+    p_prior = X_nbr / L_nbr[:, None]
     mu_prior = p_prior * L_safe[:, None]
 
     th = np.maximum(theta_g.astype(np.float64), 1.0)[None, :]
     X_arr = X_eff_csr.toarray().astype(np.float64)
-    # Exact Gamma-Poisson conjugate posterior mean on effective molecule scale, scaled back by phi_cell
     mu_eb = (mu_prior * (th + X_arr) / (th + mu_prior)) * phi_cell[:, None]
     return mu_eb.astype(np.float32)

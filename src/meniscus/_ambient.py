@@ -1,17 +1,12 @@
-"""Spike-and-Slab sparse ambient RNA decontamination.
-
-Supports both empirical empty-droplet background profiles and de novo estimation
-from filtered counts alone via JSD-merged transcriptional lineages, lysis-mixture
-coupling, bivariate capture-efficiency scaling, and sparsity-preserving
-Poisson-Gamma thinning (0 -> 0 identically in O(nnz)).
-"""
+"""Continuous Empirical-Bayes Spike-and-Slab sparse ambient RNA decontamination."""
 from __future__ import annotations
 
+import math
 import numpy as np
 import torch
 
 
-def merge_states_by_jsd(
+def merge_states_by_bic_jsd(
     row: torch.Tensor,
     col: torch.Tensor,
     val_eff: torch.Tensor,
@@ -19,81 +14,65 @@ def merge_states_by_jsd(
     singlet_w: torch.Tensor,
     M: int,
     G: int,
-    jsd_threshold: float = 0.08,
-) -> tuple[torch.Tensor, int]:
-    """Merge micro-states into distinct biological lineages via Jensen-Shannon divergence."""
+):
+    """Merge micro-states using sampling-noise-scaled multinomial BIC (G-test) on JSD."""
     device = val_eff.device
-    if M <= 1:
-        return torch.zeros_like(state_idx), 1
-
-    Y = torch.zeros((M, G), dtype=torch.float32, device=device)
     nnz = row.numel()
     chunk = 16_000_000
+    Y_mg = torch.zeros((M, G), dtype=torch.float32, device=device)
     for s0 in range(0, nnz, chunk):
         e0 = min(nnz, s0 + chunk)
-        rs = row[s0:e0].long()
-        cs = col[s0:e0].long()
-        Y.view(-1).scatter_add_(0, state_idx[rs] * G + cs, val_eff[s0:e0] * singlet_w[rs])
+        r_s = row[s0:e0].long()
+        c_s = col[s0:e0].long()
+        Y_mg.view(-1).scatter_add_(0, state_idx[r_s] * G + c_s, val_eff[s0:e0] * singlet_w[r_s])
 
-    top_k = min(3000, G)
-    top_g = torch.topk(Y.sum(dim=0), k=top_k).indices
-    Y_sub = Y[:, top_g].cpu().numpy().astype(np.float64)
+    g_tot = Y_mg.sum(dim=0)
+    act_g = torch.nonzero(g_tot >= 5.0, as_tuple=False).squeeze(-1)
+    if act_g.numel() == 0:
+        return torch.zeros_like(state_idx), 1
+    Y_sub = Y_mg[:, act_g].cpu().numpy().astype(np.float64)
+    totals = Y_sub.sum(axis=1)
+    active = [m for m in range(M) if totals[m] > 1.0]
+    if len(active) <= 1:
+        return torch.zeros_like(state_idx), 1
 
-    active = list(range(M))
-    parent = list(range(M))
-    counts = Y_sub.copy()
+    groups = [[m] for m in active]
+    g_counts = [Y_sub[m].copy() for m in active]
 
-    def find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
+    def excess_jsd(c1: np.ndarray, c2: np.ndarray) -> float:
+        L1 = float(c1.sum())
+        L2 = float(c2.sum())
+        p1 = (c1 + 1e-6) / (L1 + 1e-6 * len(c1))
+        p2 = (c2 + 1e-6) / (L2 + 1e-6 * len(c2))
+        mid = 0.5 * (p1 + p2)
+        d = float(0.5 * (np.sum(p1 * np.log(p1 / mid)) + np.sum(p2 * np.log(p2 / mid))))
+        g_eff = float(np.sum((c1 + c2) >= 5.0))
+        jsd_null = (g_eff * math.log(max(L1 + L2, 2.0))) / max(2.0 * (L1 + L2), 2.0)
+        return d - (jsd_null + 0.03)
 
-    while len(active) > 1:
-        mat = counts[active]
-        P = mat / np.maximum(mat.sum(axis=1, keepdims=True), 1.0)
-        k_act = len(active)
-        best_jsd = 1e9
-        best_pair = (-1, -1)
-        for i in range(k_act - 1):
-            pi = P[i]
-            Pj = P[i + 1 :]
-            mid = 0.5 * (pi[None, :] + Pj)
-            kl1 = np.sum(
-                np.where(pi[None, :] > 1e-12, pi[None, :] * np.log((pi[None, :] + 1e-12) / (mid + 1e-12)), 0.0),
-                axis=1,
-            )
-            kl2 = np.sum(
-                np.where(Pj > 1e-12, Pj * np.log((Pj + 1e-12) / (mid + 1e-12)), 0.0),
-                axis=1,
-            )
-            jsds = 0.5 * (kl1 + kl2)
-            j_rel = int(np.argmin(jsds))
-            if jsds[j_rel] < best_jsd:
-                best_jsd = float(jsds[j_rel])
-                best_pair = (i, i + 1 + j_rel)
-        if best_jsd >= jsd_threshold:
+    while len(groups) > 1:
+        best_ex = 1e9
+        best_pair = None
+        for i in range(len(groups)):
+            for j in range(i + 1, len(groups)):
+                ex = excess_jsd(g_counts[i], g_counts[j])
+                if ex < best_ex:
+                    best_ex = ex
+                    best_pair = (i, j)
+        if best_ex >= 0.0 or best_pair is None:
             break
-        ai, aj = active[best_pair[0]], active[best_pair[1]]
-        counts[ai] += counts[aj]
-        parent[aj] = ai
-        active.pop(best_pair[1])
+        i, j = best_pair
+        groups[i] = groups[i] + groups[j]
+        g_counts[i] = g_counts[i] + g_counts[j]
+        groups.pop(j)
+        g_counts.pop(j)
 
-    roots = sorted(set(find(i) for i in range(M)))
-    remap = {r: idx for idx, r in enumerate(roots)}
-    lut = torch.tensor([remap[find(i)] for i in range(M)], dtype=torch.long, device=device)
-    return lut[state_idx], len(roots)
-
-
-def _weighted_quantile(values: np.ndarray, weights: np.ndarray, q: float) -> float:
-    order = np.argsort(values)
-    v = values[order]
-    w = weights[order]
-    cw = np.cumsum(w)
-    if cw[-1] <= 0:
-        return 0.0
-    idx = int(np.searchsorted(cw, q * cw[-1]))
-    return float(v[min(idx, len(v) - 1)])
+    map_arr = np.zeros(M, dtype=np.int64)
+    for new_id, members in enumerate(groups):
+        for m in members:
+            map_arr[m] = new_id
+    map_t = torch.as_tensor(map_arr, dtype=torch.long, device=device)
+    return map_t[state_idx], len(groups)
 
 
 def decontaminate_ambient_spike_slab(
@@ -110,8 +89,15 @@ def decontaminate_ambient_spike_slab(
     G: int,
     empty_profile: np.ndarray | None = None,
     n_em: int = 6,
-) -> dict:
-    """Jointly estimate ambient profiles, per-cell ambient loads, and thinned endogenous counts."""
+):
+    """Unified continuous Spike-and-Slab ambient decontamination (empty prior or de novo prior).
+
+    Both modes execute the same continuous Spike-and-Slab EM estimator (in empty-droplet
+    mode, posterior Quasi-Poisson BIC averages the empirical empty profile with the
+    inferred lysis mixture; in de novo mode, the lysis mixture updates p_amb directly)
+    with continuous evidence shrinkage (no coded abstention gates) and exact sparsity
+    preservation (0 -> 0 identically).
+    """
     device = val_eff.device
     N = L_eff.shape[0]
     nnz = row.numel()
@@ -121,9 +107,9 @@ def decontaminate_ambient_spike_slab(
     p_bulk = torch.zeros((B, G), dtype=torch.float32, device=device)
     for s0 in range(0, nnz, chunk):
         e0 = min(nnz, s0 + chunk)
-        rs = row[s0:e0].long()
-        cs = col[s0:e0].long()
-        p_bulk.view(-1).scatter_add_(0, batch_idx[rs] * G + cs, val_eff[s0:e0])
+        r_s = row[s0:e0].long()
+        c_s = col[s0:e0].long()
+        p_bulk.view(-1).scatter_add_(0, batch_idx[r_s] * G + c_s, val_eff[s0:e0])
     p_bulk = p_bulk / p_bulk.sum(dim=1, keepdim=True).clamp(min=1.0)
 
     if has_empty:
@@ -131,17 +117,18 @@ def decontaminate_ambient_spike_slab(
         if ep.ndim == 1:
             ep = np.broadcast_to(ep[None, :], (B, G)).copy()
         ep = np.maximum(ep, 0.0)
-        p_emp = ep / np.maximum(ep.sum(axis=1, keepdims=True), 1e-12)
-        p_emp_all = torch.as_tensor(p_emp, dtype=torch.float32, device=device)
-        p_emp_all = (p_emp_all + 1e-10)
+        p_emp_all = torch.as_tensor(
+            ep / np.maximum(ep.sum(axis=1, keepdims=True), 1e-12), dtype=torch.float32, device=device
+        )
+        p_emp_all = p_emp_all + 1e-10
         p_emp_all = p_emp_all / p_emp_all.sum(dim=1, keepdim=True)
         p_amb = p_emp_all.clone()
     else:
         p_emp_all = None
-        p_amb = (p_bulk + 1e-10)
+        p_amb = p_bulk + 1e-10
         p_amb = p_amb / p_amb.sum(dim=1, keepdim=True)
 
-    lin_idx, M_lin = merge_states_by_jsd(row, col, val_eff, state_idx, singlet_w, M, G, jsd_threshold=0.08)
+    lin_idx, M_lin = merge_states_by_bic_jsd(row, col, val_eff, state_idx, singlet_w, M, G)
 
     a = torch.zeros(N, dtype=torch.float32, device=device)
     s = L_eff.clone().clamp(min=1.0)
@@ -151,7 +138,6 @@ def decontaminate_ambient_spike_slab(
         idx_b = torch.nonzero(batch_idx == b, as_tuple=False).squeeze(-1)
         if idx_b.numel() == 0:
             continue
-
         cb = lin_idx[idx_b]
         wb = singlet_w[idx_b].clamp(min=1e-4)
         Lb = L_eff[idx_b]
@@ -160,61 +146,35 @@ def decontaminate_ambient_spike_slab(
         N_bc.scatter_add_(0, cb, wb)
         L_bc = torch.zeros(M_lin, dtype=torch.float32, device=device)
         L_bc.scatter_add_(0, cb, wb * Lb)
-        active_c = N_bc >= 10.0
-        n_active = int(active_c.sum().item())
-
-        if (not has_empty) and n_active <= 1:
-            continue
+        w_lin = N_bc / (N_bc + 10.0)
 
         Y_cg = torch.zeros((M_lin, G), dtype=torch.float32, device=device)
         for s0 in range(0, nnz, chunk):
             e0 = min(nnz, s0 + chunk)
-            rs = row[s0:e0].long()
-            mb = (batch_idx[rs] == b)
+            r_s = row[s0:e0].long()
+            mb = (batch_idx[r_s] == b)
             if not mb.any():
                 continue
-            rb = rs[mb]
-            cb_nz = col[s0:e0][mb].long()
-            vb = val_eff[s0:e0][mb] * singlet_w[rb]
-            Y_cg.view(-1).scatter_add_(0, lin_idx[rb] * G + cb_nz, vb)
+            r_b = r_s[mb]
+            c_b = col[s0:e0][mb].long()
+            Y_cg.view(-1).scatter_add_(0, lin_idx[r_b] * G + c_b, val_eff[s0:e0][mb] * singlet_w[r_b])
 
         P_raw = Y_cg / L_bc.clamp(min=1.0)[:, None]
-        P_act_max = P_raw[active_c].max(dim=0).values if n_active > 0 else P_raw.max(dim=0).values
-        sig_gene = Y_cg.sum(dim=0) >= 15.0
+        g_tot_b = Y_cg.sum(dim=0)
+        w_gene = g_tot_b / (g_tot_b + 15.0)
         p_amb_b = p_amb[b].clone()
         mean_L_c = L_bc / N_bc.clamp(min=1.0)
 
-        contrast_mask = (P_act_max[None, :] >= 10.0 * P_raw.clamp(min=1e-10)) & sig_gene[None, :]
-        if has_empty:
-            contrast_mask = contrast_mask | ((p_amb_b[None, :] >= 3.0 * P_raw.clamp(min=1e-10)) & (p_amb_b[None, :] >= 2e-5))
+        # Continuous depletion-based silence prior (exact 0 when P_raw == P_ref, smooth up to high ambient fractions)
+        r_dep = (p_amb_b[None, :] / P_raw.clamp(min=1e-10) - 1.0).clamp(min=0.0)
+        pi_sil_raw = ((r_dep / (r_dep + 1.5)) ** 2) * w_gene[None, :]
+        pi_sil_cl = pi_sil_raw.clamp(1e-6, 1.0 - 1e-6)
+        log_prior_odds = torch.log(pi_sil_cl / (1.0 - pi_sil_cl))
 
-        n_con = contrast_mask.sum(dim=1)
-        if (not has_empty) and int((n_con >= 5).sum().item()) == 0:
-            continue
-
-        p_amb_np = p_amb_b.cpu().numpy()
-        Y_np = Y_cg.cpu().numpy()
-        N_np = N_bc.cpu().numpy()
-        cm_np = contrast_mask.cpu().numpy()
-        mL_np = mean_L_c.cpu().numpy()
-
-        a_bar_np = np.zeros(M_lin, dtype=np.float64)
-        for c in range(M_lin):
-            if (not active_c[c]) or n_con[c] < 3:
-                continue
-            m_c = cm_np[c] & (p_amb_np > 1e-5)
-            if m_c.sum() < 3:
-                continue
-            imp_a = Y_np[c, m_c] / np.maximum(N_np[c] * p_amb_np[m_c], 1e-8)
-            a_est = _weighted_quantile(imp_a, p_amb_np[m_c], 0.35)
-            a_bar_np[c] = min(max(a_est, 0.0), 0.25 * mL_np[c])
-
-        a_bar_c = torch.as_tensor(a_bar_np, dtype=torch.float32, device=device)
-        valid_a = active_c & (a_bar_c > 0)
-        if not valid_a.any():
-            continue
-        a_shared = float(torch.median(a_bar_c[valid_a]).item())
-        a_bar_c = torch.where(valid_a, a_bar_c, torch.full_like(a_bar_c, a_shared))
+        w_init = pi_sil_raw * pi_sil_raw
+        init_num = (w_init * Y_cg).sum(dim=1)
+        init_den = (w_init * N_bc[:, None] * p_amb_b[None, :]).sum(dim=1)
+        a_bar_c = torch.minimum((init_num / (init_den + 0.05)).clamp(min=0.0), 0.85 * mean_L_c)
 
         bic_pen = 0.5 * torch.log(N_bc.clamp(min=2.0) + 1.0)[:, None]
         q_sil = torch.zeros((M_lin, G), dtype=torch.float32, device=device)
@@ -230,59 +190,70 @@ def decontaminate_ambient_spike_slab(
                 - (Y_cg + eff_th) * torch.log(((Y_cg + eff_th) / (mu_amb_cg + eff_th)).clamp(min=1.0)),
                 torch.zeros_like(Y_cg),
             )
-            q_sil = torch.where(
-                contrast_mask,
-                torch.sigmoid((bic_pen + 1.5 - ll_gain).clamp(-20.0, 20.0)),
-                torch.zeros_like(Y_cg),
-            )
+            q_sil = torch.sigmoid((log_prior_odds + bic_pen + 1.5 - ll_gain).clamp(-20.0, 20.0)) * (r_dep / (r_dep + 0.5))
 
             num_c = (q_sil * Y_cg).sum(dim=1)
             den_c = (N_bc[:, None] * q_sil * p_amb_b[None, :]).sum(dim=1)
-            has_den = (den_c > 1e-4) & active_c
-            a_mle = torch.where(has_den, num_c / den_c.clamp(min=1e-6), torch.full_like(a_bar_c, a_shared))
-            a_shared = float(torch.median(a_mle[has_den]).item()) if has_den.any() else a_shared
+            # Unbiased ambient rate on silent genes, smoothly shrunk toward 0 when effective silent
+            # cell-equivalent evidence den_c = sum(N_bc * q_sil * p_amb) is small.
+            w_ev = (den_c * den_c) / (den_c * den_c + 8.0 * 8.0)
+            a_mle = w_ev * (num_c / (den_c + 1.0))
             w_sh = den_c / (den_c + 20.0)
-            a_bar_c = torch.minimum((w_sh * a_mle + (1.0 - w_sh) * a_shared).clamp(min=0.0), 0.25 * mean_L_c)
+            a_shared = float(((w_lin * N_bc * a_mle).sum() / (w_lin * N_bc).sum().clamp(min=1e-6)).item())
+            a_bar_c = torch.minimum((w_sh * a_mle + (1.0 - w_sh) * a_shared).clamp(min=0.0), 0.85 * mean_L_c)
 
-            # Conjugate Dirichlet-Multinomial Empirical-Bayes ambient profile update:
-            # Uses off-lineage silent counts in both de novo and empty-droplet modes so skewed
-            # low-UMI empty barcodes automatically adapt toward the observed cellular soup.
-            y_amb_g = (q_sil * Y_cg).sum(dim=0)
-            tot_amb_obs = float(y_amb_g.sum().item())
-            if tot_amb_obs > 10.0:
-                Y_endo_cg = (Y_cg - N_bc[:, None] * a_bar_c[:, None] * p_amb_b[None, :]).clamp(min=0.0) * (1.0 - q_sil)
-                P_endo = Y_endo_cg / Y_endo_cg.sum(dim=1, keepdim=True).clamp(min=1.0)
-                silent_any = (q_sil.max(dim=0).values > 0.3) & sig_gene
-                if int(silent_any.sum().item()) >= 5:
-                    P_sub = P_endo[:, silent_any]
-                    E_sub = ((N_bc * a_bar_c)[:, None] * q_sil[:, silent_any]).sum(dim=0).clamp(min=1e-6)
-                    y_sub = y_amb_g[silent_any]
+            if M_lin >= 2:
+                y_amb_g = (q_sil * Y_cg).sum(dim=0)
+                if float(y_amb_g.sum().item()) > 1e-3:
+                    Y_endo_cg = (Y_cg - N_bc[:, None] * a_bar_c[:, None] * p_amb_b[None, :]).clamp(min=0.0) * (1.0 - q_sil)
+                    P_endo = Y_endo_cg / Y_endo_cg.sum(dim=1, keepdim=True).clamp(min=1.0)
+                    w_sil_g = q_sil.max(dim=0).values * w_gene
+                    E_g = ((N_bc * a_bar_c)[:, None] * q_sil).sum(dim=0).clamp(min=1e-6)
+                    y_w = y_amb_g * w_sil_g
+                    E_w = E_g * w_sil_g
                     omega = N_bc / N_bc.sum().clamp(min=1.0)
                     for _ in range(10):
-                        mix = (omega @ P_sub).clamp(min=1e-12)
-                        omega = omega * ((P_sub @ (y_sub / mix)) / (P_sub @ E_sub).clamp(min=1e-8))
+                        mix = (omega @ P_endo).clamp(min=1e-12)
+                        omega = omega * ((P_endo @ (y_w / mix)) / (P_endo @ E_w).clamp(min=1e-8))
                         omega = omega / omega.sum().clamp(min=1e-12)
                     p_lysis = (omega @ P_endo).clamp(min=1e-10)
                     p_lysis = p_lysis / p_lysis.sum()
+
                     if has_empty:
-                        w_data = tot_amb_obs / (tot_amb_obs + 200.0)
+                        mu_e = (E_w * p_emp_all[b]).clamp(min=1e-10)
+                        mu_l = (E_w * p_lysis).clamp(min=1e-10)
+                        ys = y_w.sum().clamp(min=1e-8)
+                        mu_e = mu_e * (ys / mu_e.sum().clamp(min=1e-8))
+                        mu_l = mu_l * (ys / mu_l.sum().clamp(min=1e-8))
+                        nz_y = y_w > 1e-8
+                        dev_e = float((2.0 * (torch.where(nz_y, y_w * torch.log((y_w / mu_e).clamp(min=1e-12)), torch.zeros_like(y_w)) - (y_w - mu_e))).sum().item())
+                        dev_l = float((2.0 * (torch.where(nz_y, y_w * torch.log((y_w / mu_l).clamp(min=1e-12)), torch.zeros_like(y_w)) - (y_w - mu_l))).sum().item())
+                        n_eff_g = max(float(w_sil_g.sum().item()), 2.0)
+                        phi_sil = max(1.0, dev_l / max(n_eff_g - float(M_lin), 1.0))
+                        delta_bic = (dev_e - dev_l) / phi_sil - float(max(M_lin - 1, 1)) * math.log(n_eff_g)
+                        w_data = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, 0.5 * delta_bic))))
                         p_amb_b = (1.0 - w_data) * p_emp_all[b] + w_data * p_lysis
                         p_amb_b = p_amb_b / p_amb_b.sum().clamp(min=1e-12)
                     else:
                         p_amb_b = p_lysis
+
+            r_dep = (p_amb_b[None, :] / P_raw.clamp(min=1e-10) - 1.0).clamp(min=0.0)
+            pi_sil_raw = ((r_dep / (r_dep + 1.5)) ** 2) * w_gene[None, :]
+            pi_sil_cl = pi_sil_raw.clamp(1e-6, 1.0 - 1e-6)
+            log_prior_odds = torch.log(pi_sil_cl / (1.0 - pi_sil_cl))
 
         p_amb[b] = p_amb_b
 
         obs_sil_glob = torch.zeros(N, dtype=torch.float32, device=device)
         for s0 in range(0, nnz, chunk):
             e0 = min(nnz, s0 + chunk)
-            rs = row[s0:e0].long()
-            mb = (batch_idx[rs] == b)
+            r_s = row[s0:e0].long()
+            mb = (batch_idx[r_s] == b)
             if not mb.any():
                 continue
-            rb = rs[mb]
-            cb_nz = col[s0:e0][mb].long()
-            obs_sil_glob.scatter_add_(0, rb, val_eff[s0:e0][mb] * q_sil[lin_idx[rb], cb_nz])
+            r_b = r_s[mb]
+            c_b = col[s0:e0][mb].long()
+            obs_sil_glob.scatter_add_(0, r_b, val_eff[s0:e0][mb] * q_sil[lin_idx[r_b], c_b])
         obs_sil_b = obs_sil_glob[idx_b]
         mass_sil_i = (q_sil * p_amb_b[None, :]).sum(dim=1)[cb]
 
@@ -292,27 +263,24 @@ def decontaminate_ambient_spike_slab(
         mu_logL_c = mu_logL_c / N_bc.clamp(min=1.0)
         d_logL = log_L_b - mu_logL_c[cb]
 
-        pos_sil = (obs_sil_b > 0.5) & (mass_sil_i > 1e-4)
-        if int(pos_sil.sum().item()) >= 20:
-            log_a_emp = torch.log((obs_sil_b[pos_sil] / mass_sil_i[pos_sil]).clamp(min=0.5))
-            ds_p = d_logL[pos_sil]
-            var_ds = ((ds_p - ds_p.mean()) ** 2).mean().clamp(min=0.05)
-            cov_ds = ((ds_p - ds_p.mean()) * (log_a_emp - log_a_emp.mean())).mean()
-            beta_e = float((cov_ds / var_ds).clamp(0.0, 1.0).item())
-        else:
-            beta_e = 0.5
+        w_cell_reg = (obs_sil_b / (obs_sil_b + 1.0)) * (mass_sil_i / (mass_sil_i + 1e-3))
+        log_a_emp = torch.log((obs_sil_b / mass_sil_i.clamp(min=1e-6)).clamp(min=0.5))
+        w_sum = w_cell_reg.sum().clamp(min=1e-6)
+        ds_mean = (w_cell_reg * d_logL).sum() / w_sum
+        la_mean = (w_cell_reg * log_a_emp).sum() / w_sum
+        ss_ds = (w_cell_reg * (d_logL - ds_mean) ** 2).sum()
+        sp_ds = (w_cell_reg * (d_logL - ds_mean) * (log_a_emp - la_mean)).sum()
+        beta_e = float(((sp_ds + 5.0 * 0.5) / (ss_ds + 5.0)).clamp(0.0, 1.0).item())
 
-        prior_log_a = torch.log(a_bar_c[cb].clamp(min=0.1)) + beta_e * d_logL
-        inv_s2 = 2.0
+        prior_log_a = torch.log(a_bar_c[cb].clamp(min=1e-4)) + beta_e * d_logL
         u = prior_log_a.clone()
-        u_max = torch.log((0.35 * Lb).clamp(min=1.0))
+        u_max = torch.log((0.85 * Lb).clamp(min=1.0))
         for _ in range(4):
             eu = torch.exp(u).clamp(max=1e7)
-            grad = obs_sil_b - eu * mass_sil_i - (u - prior_log_a) * inv_s2
-            hess = -(eu * mass_sil_i + inv_s2)
-            u = torch.minimum((u - grad / hess).clamp(min=-6.0), u_max)
-
-        a_b = torch.where(a_bar_c[cb] > 1e-3, torch.exp(u), torch.zeros_like(u))
+            g_u = obs_sil_b - eu * mass_sil_i - (u - prior_log_a) * 2.0
+            h_u = -(eu * mass_sil_i + 2.0)
+            u = torch.minimum((u - g_u / h_u).clamp(min=-10.0), u_max)
+        a_b = torch.exp(u)
         a[idx_b] = a_b
         s[idx_b] = (Lb - a_b).clamp(min=1.0)
 
@@ -320,22 +288,15 @@ def decontaminate_ambient_spike_slab(
         P_endo_cg = Y_endo_cg / Y_endo_cg.sum(dim=1, keepdim=True).clamp(min=1.0)
         for s0 in range(0, nnz, chunk):
             e0 = min(nnz, s0 + chunk)
-            rs = row[s0:e0].long()
-            mb = (batch_idx[rs] == b)
+            r_s = row[s0:e0].long()
+            mb = (batch_idx[r_s] == b)
             if not mb.any():
                 continue
-            rb = rs[mb]
-            cb_nz = col[s0:e0][mb].long()
-            mu_endo_s = s[rb] * P_endo_cg[lin_idx[rb], cb_nz]
-            mu_amb_s = a[rb] * p_amb_b[cb_nz]
-            cell_frac = (mu_endo_s / (mu_endo_s + mu_amb_s).clamp(min=1e-12)).clamp(0.0, 1.0)
-            sl = x_cell_nz[s0:e0]
-            sl[mb] = val_eff[s0:e0][mb] * cell_frac
+            r_b = r_s[mb]
+            c_b = col[s0:e0][mb].long()
+            mu_e = s[r_b] * P_endo_cg[lin_idx[r_b], c_b]
+            mu_a = a[r_b] * p_amb_b[c_b]
+            frac = (mu_e / (mu_e + mu_a).clamp(min=1e-12)).clamp(0.0, 1.0)
+            x_cell_nz[s0:e0][mb] = val_eff[s0:e0][mb] * frac
 
-    return {
-        "x_cell_nz": x_cell_nz,
-        "a": a,
-        "s": s,
-        "p_amb": p_amb,
-        "M_lin": M_lin,
-    }
+    return {"x_cell_nz": x_cell_nz, "a": a, "s": s, "p_amb": p_amb, "M_lin": M_lin}

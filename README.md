@@ -4,6 +4,11 @@
 
 **Unified count-physics preprocessing for single-cell RNA sequencing with zero-tuning defaults.**
 
+https://github.com/user-attachments/assets/2ae559bc-5c40-446b-aaaa-2be35377599a
+
+*Meniscus v0.2.0 — Two droplets (4:50 explainer; [full 1080p60 master MP4](https://github.com/openevidence/meniscus/releases/download/v0.3.0/MENISCUS_explainer_1080p60.mp4)).*
+
+
 `Meniscus` replaces the fragmented four-tool single-cell preprocessing chain — `SoupX`/`CellBender` (ambient RNA decontamination), `Scrublet`/`DoubletFinder` (doublet detection), `normalize_total -> log1p -> HVG -> PCA` (heuristic variance transformation), and `scVI`/`PCA + Harmony`/`MAGIC` (batch integration and count denoising) — with **one unified Negative Binomial count-physics model** that runs in **~3.4 seconds per atlas on GPU** (42 seconds on CPU for 50,000 synthetic sparse cells), scales to **412,000 stacked real-density 10x PBMC cells (869M nonzeros) in 57 seconds** (and 1,000,000 synthetic sparse cells in 16 seconds / 6.2 GB VRAM), and leads the 7-atlas scIB benchmark mean (**`0.735` vs `0.722` for `PCA + Harmony` and `0.696` for `scVI`**) while jointly removing ambient RNA, calling doublets (**`2.0×` higher `F1_auto` and `+7.6 pp` higher threshold-free AUPRC than `Scrublet`** across 16 real datasets), and providing Empirical-Bayes count denoising.
 
 ![Meniscus architecture, real-density and synthetic scaling, and 7-atlas scIB frontier](figures/fig1_architecture_and_scaling.png)

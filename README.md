@@ -241,7 +241,7 @@ If you use `Meniscus` in your research, please cite:
   author  = {Tarashansky, Alexander},
   title   = {Meniscus: Unified Count-Physics Preprocessing for Single-Cell RNA Sequencing},
   year    = {2026},
-  version = {0.5.1},
+  version = {0.5.2},
   url     = {https://github.com/openevidence/meniscus},
   license = {MIT}
 }

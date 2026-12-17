@@ -76,10 +76,28 @@ def _extract_aligned_empty_profile(adata: Any, empty_adata: Any) -> np.ndarray:
             f"empty_adata is missing {len(missing)} genes present in adata.var_names (e.g. {missing[:5]})."
         )
     col_order = np.array([emp_index[g] for g in ref_genes], dtype=np.int64)
-    X_emp = _to_clean_csr(empty_adata.X)
-    rt = np.asarray(X_emp.sum(axis=1)).ravel()
-    em = (rt > 0) & (rt <= 100)
-    raw_sum = np.asarray((X_emp[em] if np.any(em) else X_emp).sum(axis=0)).ravel().astype(np.float64)
+    X_in = empty_adata.X
+    if sp.issparse(X_in):
+        if not isinstance(X_in, (sp.csr_matrix, sp.csc_matrix)):
+            X_in = X_in.tocsr()
+        data = np.asarray(X_in.data)
+        if data.size > 0 and not np.all(np.isfinite(data)):
+            raise ValueError("Input count matrix contains NaN or infinite values.")
+        if data.size > 0 and float(data.min()) < 0.0:
+            raise ValueError("Input count matrix contains negative values; raw non-negative counts are required.")
+        rt = np.asarray(X_in.sum(axis=1)).ravel()
+        em = (rt > 0) & (rt <= 100)
+        X_emp = _to_clean_csr(X_in[em] if np.any(em) else X_in)
+    else:
+        arr = np.asarray(X_in, dtype=np.float32)
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("Input count matrix contains NaN or infinite values.")
+        if arr.size > 0 and float(arr.min()) < 0.0:
+            raise ValueError("Input count matrix contains negative values; raw non-negative counts are required.")
+        rt = arr.sum(axis=1)
+        em = (rt > 0) & (rt <= 100)
+        X_emp = _to_clean_csr(arr[em] if np.any(em) else arr)
+    raw_sum = np.asarray(X_emp.sum(axis=0)).ravel().astype(np.float64)
     return raw_sum[col_order]
 
 
@@ -330,7 +348,23 @@ class Meniscus:
         Z_q, _ = project_anscombe_nb_frozen(
             row, col, val_eff, N, self.spec_state_, recenter_cohort=bool(unseen_batch)
         )
-        d_q, _ = gpu_batched_knn(Z_q, self.Z_ref_, k=min(15, self.Z_ref_.shape[0]))
+        Z_raw_ref = self.spec_state_.get("Z")
+        if not unseen_batch and len(self.phi_b_) > 1 and Z_raw_ref is not None:
+            # Project and score OOD in the unaligned spec_raw space, then transport Z_q into Z_ref_
+            d_q, nbr_raw = gpu_batched_knn(Z_q, Z_raw_ref, k=min(15, Z_raw_ref.shape[0]))
+            k_eff = d_q.shape[1]
+            sig_col = min(k_eff - 1, k_eff // 2)
+            sig = d_q[:, sig_col : sig_col + 1].clamp(min=1e-4)
+            w_loc = torch.exp(-0.5 * (d_q / sig) ** 2)
+            w_loc = w_loc / w_loc.sum(dim=1, keepdim=True).clamp(min=1e-8)
+            delta_ref = self.Z_ref_ - Z_raw_ref
+            Z_shift = torch.empty_like(Z_q)
+            for s0 in range(0, Z_q.shape[0], 2048):
+                e0 = min(Z_q.shape[0], s0 + 2048)
+                Z_shift[s0:e0] = (w_loc[s0:e0, :, None] * delta_ref[nbr_raw[s0:e0]]).sum(dim=1)
+            Z_q = Z_q + Z_shift
+        else:
+            d_q, _ = gpu_batched_knn(Z_q, self.Z_ref_, k=min(15, self.Z_ref_.shape[0]))
         ood_score = d_q.mean(dim=1).detach().cpu().numpy().astype(np.float32)
         Z_q_np = Z_q.detach().cpu().numpy().astype(np.float32)
 

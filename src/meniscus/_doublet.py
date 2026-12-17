@@ -303,8 +303,10 @@ def score_doublets_nb_pu(
         Z_b = Z_obs_all[idx_b]
         L_b = L_obs_all[idx_b]
         ng_b = ng_all[idx_b]
-        n_syn = min(max(Nb * 2, 1000), 40_000)
-        k_nn = max(15, min(60, int(round(math.sqrt(Nb)))))
+        # Preserve the <=2:1 synthetic-to-observed ratio for small batches (Nb < 500)
+        # so the fixed-k k-NN ball is not flooded with synthetic points (bit-identical for Nb >= 500).
+        n_syn = min(Nb * 2, 40_000)
+        k_nn = max(15, min(60, int(round(math.sqrt(Nb))))) if Nb >= 16 else max(3, Nb - 1)
         gen = torch.Generator(device=device)
         gen.manual_seed(seed + 19 + 37 * b)
 
@@ -366,7 +368,7 @@ def score_doublets_nb_pu(
         pi_hat = 0.0
 
         kc = min(k_nn, n_ref + n_syn - 1)
-        kc_sp = min(k_nn * 3, n_ref + n_syn - 1)
+        kc_sp = min(k_nn * 3, max(3, (n_ref + n_syn) // 2), n_ref + n_syn - 1)
         n_s_eval = min(n_syn, 4000)
         syn_self = torch.arange(n_ref, n_ref + n_s_eval, dtype=torch.long, device=device)
 
